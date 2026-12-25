@@ -1,0 +1,86 @@
+name: 1ftunnel-bionic-emulation
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  emulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install QEMU user-mode and ext4 tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user qemu-user-static android-sdk-libsparse-utils e2fsprogs unzip
+
+      - name: Download Android 9 ARM64 system image (official AOSP image)
+        run: |
+          curl -fL --retry 3 -o arm64-v8a-28_r02.zip \
+            https://dl.google.com/android/repository/sys-img/android/arm64-v8a-28_r02.zip
+          unzip -o -q arm64-v8a-28_r02.zip 'arm64-v8a/system.img'
+          # GPT partition 1 starts at sector 2048 = 1 MiB
+          dd if=arm64-v8a/system.img of=system.ext4 bs=1M skip=1 status=none
+          ls -lh system.ext4
+
+      - name: Extract minimal Android bionic rootfs
+        run: |
+          mkdir -p rootfs/system/bin rootfs/system/lib64 rootfs/data/local/tmp
+          for f in \
+            /system/bin/linker64 \
+            /system/lib64/libc.so \
+            /system/lib64/libm.so \
+            /system/lib64/libdl.so \
+            /system/lib64/liblog.so \
+            /system/lib64/libc++.so \
+            /system/lib64/libandroid.so
+          do
+            out="rootfs$f"
+            debugfs -R "dump $f $out" system.ext4 >/dev/null 2>&1 || true
+          done
+          chmod 755 rootfs/system/bin/linker64
+          cp libdnstt-arm64-v8a.so rootfs/data/local/tmp/dnstt_orig
+          cp patched-libdnstt-arm64-v8a.so rootfs/data/local/tmp/dnstt_patched
+          chmod 755 rootfs/data/local/tmp/dnstt_orig rootfs/data/local/tmp/dnstt_patched
+          ls -l rootfs/system/bin/linker64 rootfs/system/lib64 rootfs/data/local/tmp
+
+      - name: Run original and patched binaries under qemu-aarch64
+        run: |
+          set +e
+
+          echo "=== ORIGINAL: qemu-aarch64 -L rootfs dnstt_orig -h ===" | tee result.txt
+          timeout 30 qemu-aarch64 -L rootfs rootfs/data/local/tmp/dnstt_orig -h > orig.out 2>&1
+          ORIG_RC=$?
+          echo "exit_code=$ORIG_RC" | tee -a result.txt
+          cat orig.out | tee -a result.txt
+
+          echo "" | tee -a result.txt
+          echo "=== PATCHED: qemu-aarch64 -L rootfs dnstt_patched -h ===" | tee -a result.txt
+          timeout 30 qemu-aarch64 -L rootfs rootfs/data/local/tmp/dnstt_patched -h > patched.out 2>&1
+          PATCHED_RC=$?
+          echo "exit_code=$PATCHED_RC" | tee -a result.txt
+          cat patched.out | tee -a result.txt
+
+          echo ""
+          echo "=== ASSERTIONS ==="
+          FAIL=0
+          if [ "$ORIG_RC" -ne 1 ]; then echo "FAIL: original exit code $ORIG_RC != 1"; FAIL=1; else echo "PASS: original exit code = 1"; fi
+          if grep -q "1FTunnel authorization failed" orig.out; then echo "PASS: original prints '1FTunnel authorization failed'"; else echo "FAIL: original did not print authorization error"; FAIL=1; fi
+          if [ "$PATCHED_RC" -ne 0 ]; then echo "FAIL: patched exit code $PATCHED_RC != 0"; FAIL=1; else echo "PASS: patched exit code = 0"; fi
+          if grep -q "1FTunnel authorization failed" patched.out; then echo "FAIL: patched still prints authorization error"; FAIL=1; else echo "PASS: patched does not print authorization error"; fi
+          if grep -q "Usage:" patched.out; then echo "PASS: patched prints usage"; else echo "FAIL: patched did not print usage"; FAIL=1; fi
+          exit $FAIL
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 1ftunnel-emulation-results
+          path: |
+            result.txt
+            orig.out
+            patched.out
